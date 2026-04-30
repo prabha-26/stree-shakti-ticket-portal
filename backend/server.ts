@@ -1,3 +1,4 @@
+import dotenv from "dotenv";
 import express from "express";
 import cors from "cors";
 import sqlite3 from "sqlite3";
@@ -8,7 +9,9 @@ import {
   computeFallbackTrustScore,
   DEFAULT_ML_THRESHOLDS,
   toMlServicePayload
-} from "../services/mlDecisionPolicy";
+} from "../services/mlDecisionPolicy.ts";
+
+dotenv.config();
 
 const PORT = Number(process.env.BACKEND_PORT || 5001);
 const DB_PATH = process.env.DB_PATH || "./apsrtc_local.db";

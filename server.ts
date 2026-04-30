@@ -1,3 +1,4 @@
+import dotenv from "dotenv";
 import express from "express";
 import cors from "cors";
 import sqlite3 from "sqlite3";
@@ -9,7 +10,9 @@ import {
   computeFallbackTrustScore,
   DEFAULT_ML_THRESHOLDS,
   toMlServicePayload
-} from "./services/mlDecisionPolicy";
+} from "./services/mlDecisionPolicy.ts";
+
+dotenv.config();
 
 const recentLogs: any[] = [];
 
@@ -17,6 +20,7 @@ const TRAINING_SHEET_PATH =
   process.env.TRAINING_SHEET_PATH ||
   path.join(process.cwd(), "exports", "ticket_records_training.csv");
 const ML_SERVICE_URL = process.env.ML_SERVICE_URL || "http://localhost:8000";
+const DB_PATH = process.env.DB_PATH || "./apsrtc_local.db";
 
 const encodePassword = (password: string) =>
   Buffer.from(password, "utf8").toString("base64");
@@ -370,7 +374,7 @@ const sendToMLService = async (verificationEvent: any) => {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT || 3000);
 
   const trackedPrefixes = ["/api", "/auth", "/records", "/shifts", "/shift", "/user", "/health"];
 
@@ -403,7 +407,7 @@ async function startServer() {
   });
 
   // Initialize SQLite database
-  const db = new sqlite3.Database('./apsrtc_local.db', (err) => {
+  const db = new sqlite3.Database(DB_PATH, (err) => {
     if (err) {
       console.error('Error opening database', err.message);
     } else {
