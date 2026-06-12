@@ -15,7 +15,6 @@ import { storageService } from '../services/storageService';
 import { STANDARD_DISTANCES } from '../services/geoService';
 import { evaluateIssuanceDecision } from '../services/mlIssuanceService';
 import { AadharData } from '../types';
-import * as pdfjsLib from 'pdfjs-dist';
 
 // Task 9.1: Multi-step audit progress steps
 const AUDIT_STEPS = [
@@ -564,6 +563,11 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
    */
   const renderPdfFirstPageToImage = async (file: File): Promise<string | null> => {
     try {
+      // Keep PDF.js out of the application startup path. Its modern build uses
+      // browser APIs that are unavailable on some field devices and can blank
+      // the entire app if evaluated before the login screen renders.
+      const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+
       // Convert PDF to ArrayBuffer for PDF.js
       const buffer = await file.arrayBuffer();
 
@@ -571,9 +575,9 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const pdfjsAny = pdfjsLib as any;
       if (pdfjsAny.GlobalWorkerOptions) {
-        const version = pdfjsAny.version || '4.0.379';
-        const isV5 = version.startsWith('5.');
-        pdfjsAny.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${version}/build/pdf.worker.min.${isV5 ? 'mjs' : 'js'}`;
+        const version = pdfjsAny.version || '5.7.284';
+        pdfjsAny.GlobalWorkerOptions.workerSrc =
+          `https://unpkg.com/pdfjs-dist@${version}/legacy/build/pdf.worker.min.mjs`;
       }
 
       const loadingTask = pdfjsLib.getDocument({ data: buffer });
