@@ -190,8 +190,9 @@ const ShiftSetup: React.FC<ShiftSetupProps> = ({ onSetupComplete }) => {
       
       storageService.setShift(data);
       onSetupComplete(data);
-    } catch (err) {
-      setError("Identity verification failed. Please retry.");
+    } catch (err: any) {
+      console.error('ShiftSetup error:', err);
+      setError(`Identity verification failed. Please retry. Details: ${err.message}`);
     } finally {
       setLoading(false);
     }

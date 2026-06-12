@@ -21,7 +21,22 @@ const getStoredArray = <T,>(key: string): T[] => {
 };
 
 const setStoredArray = <T,>(key: string, value: T[]): void => {
-  localStorage.setItem(key, JSON.stringify(value));
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'QuotaExceededError' && Array.isArray(value) && value.length > 0) {
+      console.warn(`Quota exceeded for ${key}. Truncating oldest records.`);
+      // Drop the oldest 30% of records
+      const truncated = value.slice(Math.floor(value.length * 0.3));
+      try {
+        localStorage.setItem(key, JSON.stringify(truncated));
+      } catch (retryErr) {
+        console.error('Still exceeded quota after truncation:', retryErr);
+      }
+    } else {
+      console.error('Error saving to localStorage:', err);
+    }
+  }
 };
 
 const buildUsageTracker = (records: TicketRecord[]): Record<string, number> => {
@@ -55,7 +70,18 @@ const replaceConductorRecords = (conductorId: string, incomingRecords: TicketRec
 
 const upsertRecord = (record: TicketRecord): TicketRecord[] => {
   const records = getStoredArray<TicketRecord>(STORAGE_KEY);
-  const nextRecords = normalizeRecords([...records.filter((item) => item.id !== record.id), record]);
+  // Remove bulky ID scan image before storing in local cache to prevent QuotaExceededError
+  // (TicketRecord may or may not include imageProof depending on type evolution.)
+  const localRecord = { ...record } as TicketRecord & { imageProof?: unknown };
+
+  if ('imageProof' in localRecord) {
+    delete localRecord.imageProof;
+  }
+  
+  const nextRecords = normalizeRecords([
+    ...records.filter((item) => item.id !== record.id),
+    localRecord
+  ]);
   setStoredArray(STORAGE_KEY, nextRecords);
   refreshUsageTracker(nextRecords);
   return nextRecords;
@@ -226,17 +252,23 @@ export const storageService = {
   },
 
   setShift: (data: ShiftData) => {
+    // Remove bulky base64 selfie from shift data to prevent QuotaExceededError
+    const localData = { ...data };
+    if ('conductorSelfie' in localData) {
+      delete localData.conductorSelfie;
+    }
+
     // 1. Active Session
-    localStorage.setItem(SHIFT_KEY, JSON.stringify(data));
+    localStorage.setItem(SHIFT_KEY, JSON.stringify(localData));
     
     // 2. History
     const history = storageService.getAllShiftHistory();
-    history.push(data);
-    localStorage.setItem(SHIFT_HISTORY_KEY, JSON.stringify(history));
+    history.push(localData);
+    setStoredArray(SHIFT_HISTORY_KEY, history);
     
     // 3. Persistence
-    if (data.conductorId) {
-        localStorage.setItem(`shift_persist_${data.conductorId}`, JSON.stringify(data));
+    if (localData.conductorId) {
+        localStorage.setItem(`shift_persist_${localData.conductorId}`, JSON.stringify(localData));
     }
 
     // 4. Cloud Sync
@@ -244,7 +276,7 @@ export const storageService = {
         fetch(`${getApiBaseUrl()}/shifts`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(data)
+            body: JSON.stringify(data) // Still send full data (with selfie) to backend
         }).catch(e => console.warn("Cloud shift sync failed"));
     }
   },

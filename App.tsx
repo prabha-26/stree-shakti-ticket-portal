@@ -83,7 +83,15 @@ const App: React.FC = () => {
 
   useEffect(() => {
     const timer = setTimeout(() => setIsAppReady(true), 1200);
-    
+
+    // SECURITY/OFFLINE DEFAULT:
+    // Prevent Aadhaar upload/scan from triggering cloud ML evaluation when the
+    // operator didn't explicitly switch to LIVE for this session.
+    const savedMode = localStorage.getItem('app_mode');
+    if (savedMode !== 'LIVE' && savedMode !== 'OFFLINE') {
+      localStorage.setItem('app_mode', 'OFFLINE');
+    }
+
     // SECURITY: Force a fresh session on reload without discarding local audit history.
     authService.logout({ purgeConductorData: false });
     setIsLoggedIn(false);

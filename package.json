@@ -22,6 +22,7 @@
     "face-api.js": "^0.22.2",
     "jsqr": "1.4.0",
     "lucide-react": "^0.562.0",
+    "pdfjs-dist": "^5.7.284",
     "qrcode.react": "^4.2.0",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",

@@ -64,9 +64,30 @@ export const buildValidationMessage = (
   return `${baseMessage} ${detail}`.trim();
 };
 
+const DISTRICT_LINE_REPLACEMENTS: Array<[RegExp, string]> = [
+  // Fix common OCR artefacts where trailing address keywords are merged
+  // into the name field. Example: "... DISTRICT GUNTUR I HD".
+  [/\bDISTRICT\b\s*.*$/i, ''],
+  [/\bDIST\b\s*.*$/i, ''],
+  [/\bGUNTUR\b\s*.*$/i, ''],
+  [/\b\bI\b\s*HD\b.*$/i, ''],
+  [/\bHD\b.*$/i, ''],
+];
+
 export const cleanIdentityName = (value?: string | null): string => {
-  return normalizeWhitespace(String(value || '')).toUpperCase();
+  let normalized = normalizeWhitespace(String(value || '')).toUpperCase();
+
+  // Apply targeted stripping for known OCR contamination patterns.
+  for (const [re, replacement] of DISTRICT_LINE_REPLACEMENTS) {
+    normalized = normalized.replace(re, replacement);
+  }
+
+  // Collapse whitespace after stripping.
+  normalized = normalizeWhitespace(normalized);
+
+  return normalized;
 };
+
 
 /**
  * Returns true if the string contains non-ASCII characters typical of

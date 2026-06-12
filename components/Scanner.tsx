@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Camera, Bus, MapPinned, Loader2, RefreshCw, Navigation, UserCheck, AlertCircle, Heart, UserX, CheckCircle2, Upload, QrCode, Power, XCircle, ShieldCheck, UserRound, Zap, Fingerprint, Search, Info, ScanLine, HandMetal, History, ShieldAlert, UserPlus, Repeat, ChevronDown } from 'lucide-react';
-import { extractAadharDataFromImage, validateBiometricCapture, verifyBiometricMatch } from '../services/geminiService';
+import { extractAadharDataFromImage, validateBiometricCapture, verifyBiometricMatch, warmUpOcrWorker } from '../services/geminiService';
 import { detectQrFromImage, parseAadharQrData } from '../services/aadharQrService';
 import {
   buildValidationMessage,
@@ -15,6 +15,7 @@ import { storageService } from '../services/storageService';
 import { STANDARD_DISTANCES } from '../services/geoService';
 import { evaluateIssuanceDecision } from '../services/mlIssuanceService';
 import { AadharData } from '../types';
+import * as pdfjsLib from 'pdfjs-dist';
 
 // Task 9.1: Multi-step audit progress steps
 const AUDIT_STEPS = [
@@ -124,6 +125,13 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
       if (scanIntervalRef.current) clearInterval(scanIntervalRef.current);
     };
   }, [cameraActive, step, loading, idData]);
+
+  useEffect(() => {
+    if (!cameraActive || loading || step !== 'ID_SCAN') return;
+    warmUpOcrWorker().catch(() => {
+      // Warm-up best-effort; if it fails, OCR will still load when needed.
+    });
+  }, [cameraActive, loading, step]);
 
   const stopCamera = () => {
     if (scanIntervalRef.current) {
@@ -374,6 +382,41 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
     };
 
     if (!mlDecision.approved) {
+      // Safe UX change:
+      // - Do NOT hard-terminate for "low trust" ML denials.
+      // - Instead, route to the existing supervisor flow (Manual Override).
+      // - Keep hard termination for explicitly "anomaly" flagged events.
+      const isAnomalyDeny = mlDecision.anomalyFlag === true;
+      const isLowTrustDeny = !isAnomalyDeny;
+
+      if (isLowTrustDeny) {
+        setError({
+          message: `${mlDecision.reason} Supervisor review required (Manual Override available).`,
+          isSecurity: true,
+          allowManualOverride: true
+        });
+        setStatusMessage('ML Review Required');
+        notify(
+          `${mlDecision.reason} Manual Override available for supervisor review.`,
+          'error'
+        );
+
+        // Still record the denial for auditing, but don't terminate issuance flow immediately.
+        reportDeniedAttempt(
+          'ML_LOW_TRUST_REVIEW',
+          `${mlDecision.reason} (Manual Override requested by supervisor)`,
+          evidenceImage || data.passengerPhoto || data.imageProof,
+          enrichedData
+        );
+
+        // Stop camera / reset loader state but keep Manual Override UI available.
+        setLoading(false);
+        setAuditProgress(0);
+        setCameraActive(false);
+        return false;
+      }
+
+      // Anomaly-guard denials remain hard-blocked.
       terminateAttempt(
         'ML_RISK_REJECTED',
         `${mlDecision.reason} Ticket issuance terminated.`,
@@ -486,16 +529,20 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
     if (isPdf) {
       // Render the PDF first page to a canvas image via an object URL + html2canvas
       renderPdfFirstPageToImage(file)
-        .then(dataUrl => { if (dataUrl) processImageForId(dataUrl); })
-        .catch(() => {
-          // If PDF rendering fails, try sending the raw base64 to Gemini
-          // (Gemini Vision supports PDF inline data)
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            const result = reader.result as string;
-            if (result) processImageForId(result);
-          };
-          reader.readAsDataURL(file);
+        .then(dataUrl => {
+          if (dataUrl) processImageForId(dataUrl);
+          else {
+            notify('Could not render Aadhaar PDF page. Use manual entry.', 'error');
+          }
+        })
+        .catch((err) => {
+          console.error(err);
+          notify(`Could not render Aadhaar PDF: ${err instanceof Error ? err.message : String(err)}. Use manual entry.`, 'error');
+          setLoading(false);
+          setAuditProgress(0);
+          setError({ message: 'Could not read Aadhaar PDF.', isSecurity: false, allowManualOverride: true });
+          resetScannerFlow();
+          setShowManualEntry(true);
         });
       return;
     }
@@ -515,47 +562,50 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
    * native PDF renderer exposed through an <object> element + html2canvas,
    * or via the window.html2canvas CDN script already loaded in index.html.
    */
-  const renderPdfFirstPageToImage = (file: File): Promise<string | null> => {
-    return new Promise((resolve, reject) => {
-      const objectUrl = URL.createObjectURL(file);
+  const renderPdfFirstPageToImage = async (file: File): Promise<string | null> => {
+    try {
+      // Convert PDF to ArrayBuffer for PDF.js
+      const buffer = await file.arrayBuffer();
 
-      // Create a hidden iframe to render the PDF
-      const iframe = document.createElement('iframe');
-      iframe.style.cssText = 'position:fixed;top:-9999px;left:-9999px;width:794px;height:1123px;opacity:0;pointer-events:none;';
-      iframe.src = objectUrl;
+      // Configure worker (required by pdfjs-dist in many bundlers)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const pdfjsAny = pdfjsLib as any;
+      if (pdfjsAny.GlobalWorkerOptions) {
+        const version = pdfjsAny.version || '4.0.379';
+        const isV5 = version.startsWith('5.');
+        pdfjsAny.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${version}/build/pdf.worker.min.${isV5 ? 'mjs' : 'js'}`;
+      }
 
-      const cleanup = () => {
-        try { document.body.removeChild(iframe); } catch {}
-        URL.revokeObjectURL(objectUrl);
+      const loadingTask = pdfjsLib.getDocument({ data: buffer });
+      const pdf = await loadingTask.promise;
+
+      const page = await pdf.getPage(1);
+
+      // Scale 2.0 provides an excellent balance of OCR clarity and speed (Tesseract struggles with massive images)
+      const scale = 2.0;
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+
+      const renderContext = {
+        canvasContext: ctx,
+        canvas: canvas,
+        viewport,
       };
 
-      iframe.onload = async () => {
-        try {
-          await new Promise(r => setTimeout(r, 800)); // let PDF render
-          if (window.html2canvas && iframe.contentDocument?.body) {
-            const canvas = await window.html2canvas(iframe.contentDocument.body, {
-              scale: 2,
-              useCORS: true,
-              backgroundColor: '#ffffff',
-            });
-            cleanup();
-            resolve(canvas.toDataURL('image/jpeg', 0.92));
-          } else {
-            cleanup();
-            reject(new Error('html2canvas not available'));
-          }
-        } catch (err) {
-          cleanup();
-          reject(err);
-        }
-      };
+      await page.render(renderContext).promise;
 
-      iframe.onerror = () => { cleanup(); reject(new Error('PDF load failed')); };
-      document.body.appendChild(iframe);
-
-      // Timeout safety
-      setTimeout(() => { cleanup(); reject(new Error('PDF render timeout')); }, 8000);
-    });
+      // Convert to JPEG for Tesseract
+      return canvas.toDataURL('image/jpeg', 0.95);
+    } catch (err) {
+      console.error('PDF Render Error:', err);
+      throw err;
+    }
   };
 
   const processImageForId = async (dataUrl: string, pixelData?: { data: Uint8ClampedArray, w: number, h: number }) => {
@@ -692,6 +742,7 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
           return;
         }
 
+        console.error("Missing front side fields:", extractedData);
         terminateAttempt(
           'INSUFFICIENT_DATA',
           buildValidationMessage('INSUFFICIENT_DATA', 'Required Aadhaar fields were not found.'),
@@ -704,6 +755,7 @@ const Scanner: React.FC<ScannerProps> = ({ onDataExtracted, onDataDenied, onToas
       // --- END BACK SIDE LOGIC ---
 
       if (!hasMinimumIssuableIdentity(extractedData)) {
+        console.error("Failed hasMinimumIssuableIdentity:", extractedData);
         terminateAttempt(
           'INSUFFICIENT_DATA',
           buildValidationMessage('INSUFFICIENT_DATA', 'Required Aadhaar fields were not found.'),
